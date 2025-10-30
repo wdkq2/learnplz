@@ -1,7 +1,15 @@
+import base64
+import binascii
+import io
 import os
-from flask import Flask, render_template, request, jsonify
+from datetime import datetime
+from typing import Optional
+
+from flask import Flask, render_template, request, jsonify, send_file
 from dotenv import load_dotenv
 import requests
+from docx import Document
+from docx.shared import Inches
 
 # .env 파일에서 환경 변수를 로드합니다.
 load_dotenv()
@@ -30,6 +38,7 @@ def analyze():
     
     # 프론트엔드에서 받은 데이터를 기반으로 OpenAI에 보낼 payload를 구성합니다.
     payload = {
+        # gpt-4o는 텍스트와 이미지 URL이 혼합된 메시지를 처리할 수 있는 멀티모달 모델입니다.
         "model": "gpt-4o",
         "messages": [{
             "role": "user",
@@ -62,6 +71,99 @@ def analyze():
         
         print(f"🛑 OpenAI API 호출 실패: {error_message}")
         return jsonify({"error": f"OpenAI API 호출 실패: {error_message}"}), 500
+
+
+def _decode_data_url(data_url: Optional[str]) -> Optional[bytes]:
+    """Decode a base64 data URL into raw bytes."""
+    if not data_url or not data_url.startswith("data:"):
+        return None
+    try:
+        header, encoded = data_url.split(",", 1)
+    except ValueError:
+        return None
+    if ";base64" not in header:
+        return None
+    try:
+        return base64.b64decode(encoded)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _sanitize_filename(filename: str) -> str:
+    base_name = filename.rsplit('.', 1)[0]
+    safe = ''.join(ch for ch in base_name if ch.isalnum() or ch in (' ', '_', '-')).strip()
+    return safe or "analysis_report"
+
+
+@app.route('/create-report', methods=['POST'])
+def create_report():
+    if not request.is_json:
+        return jsonify({"error": "유효하지 않은 요청 형식입니다. JSON 데이터를 전송해주세요."}), 400
+
+    payload = request.get_json(silent=True) or {}
+    title = payload.get("title", "보고서")
+    global_summary = payload.get("global_summary", "")
+    analysis_results = payload.get("analysis_results", [])
+    if not isinstance(analysis_results, list):
+        analysis_results = []
+
+    document = Document()
+
+    document.add_heading(title.replace('.pdf', ''), level=0)
+    document.add_paragraph(f"생성일: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    document.add_page_break()
+    document.add_heading("Executive Summary", level=1)
+    for line in str(global_summary).split('\n'):
+        document.add_paragraph(line)
+
+    document.add_page_break()
+    document.add_heading("상세 분석 (Detailed Analysis)", level=1)
+
+    for index, result in enumerate(analysis_results, start=1):
+        group = result.get("group") if isinstance(result, dict) else {}
+        if not isinstance(group, dict):
+            group = {}
+        group_id = group.get("id", index)
+        pages = group.get("pages") or []
+        pages_text = ", ".join(str(page) for page in pages) if pages else "N/A"
+        document.add_heading(f"그룹 {group_id} (페이지: {pages_text})", level=2)
+
+        intent = group.get("intent", "")
+        intent_paragraph = document.add_paragraph()
+        intent_run = intent_paragraph.add_run("분석 초점: ")
+        intent_run.bold = True
+        intent_paragraph.add_run(str(intent))
+
+        images = result.get("images") if isinstance(result, dict) else []
+        for image_data_url in images or []:
+            image_bytes = _decode_data_url(image_data_url)
+            if not image_bytes:
+                continue
+            image_stream = io.BytesIO(image_bytes)
+            try:
+                document.add_picture(image_stream, width=Inches(6))
+            except Exception as picture_error:  # pylint: disable=broad-except
+                document.add_paragraph(f"[이미지 추가 실패: {picture_error}]")
+
+        analysis_text = result.get("analysis", "") if isinstance(result, dict) else ""
+        for line in str(analysis_text).split('\n'):
+            document.add_paragraph(line)
+
+        document.add_paragraph()
+
+    buffer = io.BytesIO()
+    document.save(buffer)
+    buffer.seek(0)
+
+    filename = f"{_sanitize_filename(str(title))}_analysis_report.docx"
+
+    return send_file(
+        buffer,
+        as_attachment=True,
+        download_name=filename,
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
 
 if __name__ == '__main__':
     port = 5001
